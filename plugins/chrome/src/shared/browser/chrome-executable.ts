@@ -6,7 +6,22 @@ export function chromeExecutable(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  if (env.BROCREW_CHROME_EXECUTABLE || platform !== 'win32') return env.BROCREW_CHROME_EXECUTABLE
+  if (env.BROCREW_CHROME_EXECUTABLE || (platform !== 'win32' && platform !== 'darwin')) {
+    return env.BROCREW_CHROME_EXECUTABLE
+  }
+  if (platform === 'darwin') {
+    const bundle = (root: string) =>
+      path.posix.join(root, 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome')
+    const system = firstFile([bundle('/Applications')])
+    if (system) return system
+    try {
+      const home = browserEnvironment(env, platform).HOME!
+      return firstFile([bundle(path.posix.join(home, 'Applications'))])
+    } catch {
+      // The account's home cannot be read: keep asking for the Chrome channel.
+      return undefined
+    }
+  }
   const account = browserEnvironment(env, platform)
   const drive = env.SystemDrive ?? path.win32.parse(account.HOME!).root
   const roots = [
@@ -14,8 +29,13 @@ export function chromeExecutable(
     env['ProgramFiles(x86)'] ?? path.win32.join(drive, 'Program Files (x86)'),
     account.LOCALAPPDATA!,
   ]
-  for (const root of roots) {
-    const candidate = path.win32.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')
+  return firstFile(
+    roots.map((root) => path.win32.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')),
+  )
+}
+
+function firstFile(candidates: string[]): string | undefined {
+  for (const candidate of candidates) {
     try {
       if (fs.statSync(candidate).isFile()) return candidate
     } catch {

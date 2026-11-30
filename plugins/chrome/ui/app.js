@@ -1,6 +1,10 @@
 let revision = 0
 let closed = false
-const { rpc, pending } = window.createPluginUiRpc(
+const {
+  rpc,
+  close: closeRpc,
+  hasPending,
+} = window.createPluginUiRpc(
   () => revision,
   () => closed,
 )
@@ -503,21 +507,18 @@ async function refresh() {
 document.querySelector('#create').addEventListener('submit', (event) => {
   event.preventDefault()
   const input = document.querySelector('#name')
+  const submittedName = input.value
   if (input.checkValidity())
-    void propose({ action: 'create-profile', profile: input.value }, () => {
-      input.value = ''
+    void propose({ action: 'create-profile', profile: submittedName }, () => {
+      if (input.value === submittedName) input.value = ''
     })
 })
 const timer = setInterval(() => {
-  if (!closed && !composing && pending.size === 0) void refresh()
+  if (!closed && !composing && !hasPending()) void refresh()
 }, 1500)
 window.addEventListener('pagehide', () => {
   closed = true
   clearInterval(timer)
-  for (const p of pending.values()) {
-    clearTimeout(p.timer)
-    p.reject(new Error('closed'))
-  }
-  pending.clear()
+  closeRpc()
 })
 void refresh()
