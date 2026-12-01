@@ -530,7 +530,7 @@ it('retains the lease between context close and confirmed Chrome end', async () 
   expect(release).toHaveLastReturnedWith(true)
 })
 
-function realSharedFixture() {
+function realSharedFixture(readVolumeIdentity?: () => string) {
   const root = home()
   const shared = path.join(root, 'shared')
   const local = path.join(root, 'workspace-a')
@@ -544,6 +544,7 @@ function realSharedFixture() {
     chromeState: () => 'ended',
     ownerState: () => 'alive',
     processIdentity: { pid: process.pid, birth: 'fictional' },
+    ...(readVolumeIdentity ? { readVolumeIdentity } : {}),
   })
   return { ...toolFixture(store), shared, store }
 }
@@ -743,6 +744,88 @@ it('the production factory keeps the same target through permission changes duri
     expect(context.closed).toBe(false)
   } finally {
     lock.resolve(false)
+    await browser.closeAll()
+  }
+})
+
+it("rechecks a running call's profile between steps without a new volume lookup each time", async () => {
+  let volume = 'apfs:11111111-1111-4111-8111-111111111111'
+  const lookups = vi.fn(() => volume)
+  const f = realSharedFixture(lookups)
+  f.filled.resolve()
+  lookups.mockClear()
+  await f.call('fill', { tabId: f.tab.id, ref: 'e1', text: 'fictional', submit: true })
+  expect(f.press).toHaveBeenCalledOnce()
+  // Admission and the tab tool's own profile checks observe the volume (4 here); the fence's
+  // checks before and after every browser step reuse what this call saw. Before this change: 28.
+  expect(lookups.mock.calls.length).toBeLessThanOrEqual(4)
+  // The next call observes afresh, and a volume that changed meanwhile is refused there.
+  volume = 'apfs:22222222-2222-4222-8222-222222222222'
+  await expect(
+    f.call('fill', { tabId: f.tab.id, ref: 'e1', text: 'fictional', submit: true }),
+  ).rejects.toThrow('unavailable')
+  expect(f.press).toHaveBeenCalledOnce()
+})
+it('a call started after a volume change is refused while an earlier call is still running', async () => {
+  let volume = 'apfs:11111111-1111-4111-8111-111111111111'
+  const f = realSharedFixture(() => volume)
+  const first = f.call('fill', { tabId: f.tab.id, ref: 'e1', text: 'fictional', submit: true })
+  await f.filling.promise
+  volume = 'apfs:22222222-2222-4222-8222-222222222222'
+  // The overlapping call's own admission observes the new volume; the first call's
+  // observations are not shared with it.
+  await expect(f.call('list_tabs', { profile: 'fern' })).rejects.toThrow('unavailable')
+  f.filled.resolve()
+  await first
+  expect(f.press).toHaveBeenCalledOnce()
+  await expect(f.call('list_tabs', { profile: 'fern' })).rejects.toThrow('unavailable')
+})
+
+it("delivers a running browser's page events without a profile check each, and still checks actions", async () => {
+  const lookups = vi.fn(() => 'apfs:11111111-1111-4111-8111-111111111111')
+  const f = realSharedFixture(lookups)
+  const context = new Context()
+  const raw = Object.assign(new EventEmitter(), {
+    isClosed: () => false,
+    url: () => 'about:blank',
+    context: () => context,
+    title: async () => 'fictional',
+    mainFrame: () => ({}),
+  }) as unknown as Page
+  context.pages = () => [raw]
+  const browser = new ChromeBrowser({
+    dirOf: f.store.dirOf,
+    downloadsRoot: f.deps.downloadsRoot,
+    acquireLease: f.store.shared!.acquire,
+    authorization: f.store.shared!.identity,
+    lockHeld: async () => false,
+    launchContext: async () => context as unknown as BrowserContext,
+  })
+  try {
+    await browser.ensure('fern')
+    const page = await browser.newPage('fern', { newWindow: false })
+    const seen = vi.fn()
+    page.on('console', seen)
+    lookups.mockClear()
+    for (let i = 0; i < 200; i++) (raw as unknown as EventEmitter).emit('console', { i })
+    expect(seen).toHaveBeenCalledTimes(200)
+    // Before this change each event ran a full profile check: 200 lookups, each stopping the server.
+    expect(lookups).not.toHaveBeenCalled()
+    await expect(page.title()).resolves.toBe('fictional')
+    // A profile change still refuses the next action on the page.
+    const file = path.join(f.shared, 'registry.json')
+    const registry = JSON.parse(fs.readFileSync(file, 'utf8'))
+    registry.profiles.find((p: { name: string }) => p.name === 'fern').state = 'deleting'
+    registry.revision++
+    fs.writeFileSync(file, JSON.stringify(registry))
+    // The checked handle refuses the call before it reaches Chrome.
+    expect(() => page.title()).toThrow('profile authorization changed')
+    // A listener that calls into the page after the change drops its event and throws nothing.
+    const navigated = vi.fn(() => page.mainFrame())
+    page.on('framenavigated', navigated)
+    expect(() => (raw as unknown as EventEmitter).emit('framenavigated', {})).not.toThrow()
+    expect(navigated).toHaveBeenCalledOnce()
+  } finally {
     await browser.closeAll()
   }
 })
