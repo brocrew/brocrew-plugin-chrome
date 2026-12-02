@@ -125,8 +125,12 @@ it('two separate processes cannot acquire one lease; after owner exit exactly on
   expect([b, c].filter((one) => one.text().startsWith('acquired'))).toHaveLength(1)
   expect([b, c].filter((one) => one.text().startsWith('refused'))).toHaveLength(1)
   const winner = [b, c].find((one) => one.text().startsWith('acquired'))!
+  // These workers hold reservations without starting Chrome. Owner liveness is still native.
+  const observer = f.open()
+  expect((await observer.shared.observeViews())('fern').inUseIn).toBeDefined()
   winner.child.kill('SIGKILL')
   await winner.done
+  expect((await observer.shared.observeViews())('fern').inUseIn).toBeUndefined()
   const lease = a.shared.acquire('fern')
   expect(() => a.shared.acquire('fern')).toThrow()
   lease.release()
