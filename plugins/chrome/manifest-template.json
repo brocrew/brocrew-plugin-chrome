@@ -1,7 +1,7 @@
 {
   "format": 2,
   "id": "chrome",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "sourceCommit": "2618dab1b1e3672bdddae5ed771a0ecf84e0002e",
   "platforms": [
     {
@@ -116,6 +116,7 @@
               "create-profile",
               "set-enabled",
               "open-window",
+              "close-profile",
               "delete-profile",
               "helper-on",
               "set-flags",
@@ -200,6 +201,10 @@
       {
         "id": "open-window",
         "text": "Open window"
+      },
+      {
+        "id": "close-profile",
+        "text": "Close profile"
       },
       {
         "id": "no-profiles",
