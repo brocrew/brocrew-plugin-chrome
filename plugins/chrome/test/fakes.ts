@@ -317,8 +317,10 @@ export class FakeBrowser implements ProfileBrowser {
     this.pages.delete(profile)
     for (const cb of this.closedListeners.get(profile) ?? []) cb(cur.generation)
   }
-  requestClose(profile: string, signal: AbortSignal): Promise<void> {
+  requestClose(profile: string, signal: AbortSignal, onlyWithoutTabs = false): Promise<void> {
     signal.throwIfAborted()
+    if (onlyWithoutTabs && this.pages.get(profile)?.some((p) => !p.isClosed()))
+      return Promise.resolve()
     return this.close(profile)
   }
   captures: string[] = []
@@ -426,11 +428,11 @@ export class FakeBrowser implements ProfileBrowser {
   dir(profile: string): string {
     return this.dirFor(profile)
   }
-  removeWhenIdle(profile: string, remove: () => void): Promise<void> {
+  removeWhenIdle(profile: string, remove: () => void | Promise<void>): Promise<void> {
     return this.exclusive(profile, async () => {
       if (this.state(profile) || (this.operations.get(profile) ?? 0) > 0)
         throw new ProfileInUseError()
-      remove()
+      await remove()
     })
   }
   async operate<T>(profile: string, fn: () => Promise<T>): Promise<T> {

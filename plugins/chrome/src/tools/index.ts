@@ -58,6 +58,7 @@ export {
   describeError,
   jsonValue,
 } from './common.js'
+import { retryAsync } from '../../../shared/atomic-file.js'
 export type { ToolDeps, ToolOutput } from './common.js'
 export function buildToolDefs(): ToolDef[] {
   return fenceToolDefs([
@@ -204,7 +205,7 @@ export function buildToolDefs(): ToolDef[] {
         await deps.browser.exclusive(name, async () => {
           await deps.browser.close(name, deps.signal)
           deps.signal?.throwIfAborted()
-          deps.store.remove(name)
+          await retryAsync(() => deps.store.remove(name))
         })
         return { json: { deleted: name } }
       },
@@ -248,9 +249,14 @@ export function buildToolDefs(): ToolDef[] {
         required: ['tabId'],
       },
       async run(a, deps) {
-        const { notes } = await onTab(deps, a, async ({ page }) => {
+        const { value: emptied, notes } = await onTab(deps, a, async ({ tab, page }) => {
           await page.close()
+          return deps.tabs.list(generationOf(deps), tab.profile).length === 0
+            ? tab.profile
+            : undefined
         })
+        // The agent closed the profile's last tab: end its Chrome so no idle icon stays behind.
+        if (emptied) await deps.browser.requestClose(emptied, AbortSignal.timeout(5000), true)
         return withNotes({ ok: true }, notes)
       },
     },
