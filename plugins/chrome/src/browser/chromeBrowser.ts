@@ -44,11 +44,11 @@ import type { requestMacProfileQuit } from './macProfileQuit.js'
 import { untilAbort } from './waitForBrowser.js'
 // A native lock can belong to another Chrome whose exit we do not control. Allow a brief
 // handoff before reporting it busy. The managed close of our own context is awaited separately.
-export const LOCK_WAIT_MS = 5000
-export const CLOSE_MS = 10000
-export const EXIT_GRACE_MS = 1500
-export const KILL_GRACE_MS = 3000
-export const WAIT_POLL_MS = 1500
+const LOCK_WAIT_MS = 5000
+const CLOSE_MS = 10000
+const EXIT_GRACE_MS = 1500
+const KILL_GRACE_MS = 3000
+const WAIT_POLL_MS = 1500
 export interface ChromeBrowserOptions {
   dirOf: (profile: string) => string
   /** Synchronous admission; release must retain its token while Chrome termination is uncertain. */
@@ -282,6 +282,7 @@ export class ChromeBrowser implements ProfileBrowser {
       check()
     }
     const stagingDir = this.privateDownloadStage(dir)
+    const dropStage = () => new PrivateDownloadFiles(this.downloadRoot(dir)).removeEmpty(stagingDir)
     const helped = extensions && this.opts.helperSource !== undefined
     const helperSwitch = () => this.opts.helperFor?.(e.name) ?? 'on'
     // Chrome forgets the helper, and the person's switch, at any start; read it first. A Turn on
@@ -296,7 +297,7 @@ export class ChromeBrowser implements ProfileBrowser {
     const base: ChromiumLaunchOptions = {
       profileDir: dir,
       ...launchTarget(found ? { ...this.choice, executablePath: found } : this.choice),
-      ...(stagingDir ? { downloadsPath: stagingDir } : {}),
+      downloadsPath: stagingDir,
       ...(this.opts.noSandbox === true ? {} : { chromiumSandbox: true }),
       ignoreAllDefaultArgs: true,
       args: launchArgs({
@@ -327,23 +328,18 @@ export class ChromeBrowser implements ProfileBrowser {
         this.logger.warn('browser launch failed: no browser found', {
           channel: this.choice.channel,
         })
-        if (stagingDir) new PrivateDownloadFiles(this.downloadRoot(dir)).removeEmpty(stagingDir)
+        dropStage()
         throw new BrowserNotFoundError()
       }
       this.logger.warn('browser launch failed', {
         errorName: err instanceof Error ? err.name : 'unknown',
       })
-      if (stagingDir) new PrivateDownloadFiles(this.downloadRoot(dir)).removeEmpty(stagingDir)
+      dropStage()
       throw err
-    }
-    try {
-      check()
-    } catch (error) {
-      await this.closeNow(e, signal, ctx).catch(() => undefined)
-      throw error
     }
     let nativeDownloads: Entry['downloads']
     try {
+      check()
       nativeDownloads = await this.nativeDownloads(
         ctx,
         stagingDir,
@@ -354,8 +350,8 @@ export class ChromeBrowser implements ProfileBrowser {
       )
       check()
     } catch (error) {
-      await this.closeNow(e, signal, ctx)
-      new PrivateDownloadFiles(this.downloadRoot(dir)).removeEmpty(stagingDir)
+      await this.closeNow(e, signal, ctx).catch(() => undefined)
+      dropStage()
       throw error
     }
     const generation = ++this.generations

@@ -15,6 +15,7 @@ import { createProfileStore, displayNameOf } from './profiles/store.js'
 import { createSharedProfileStore } from './profiles/sharedStore.js'
 import { sharedProfilesRelease, sharedProfilesReleased } from './sharedProfilesRelease.js'
 import type { ProfileStore } from './profiles/store.js'
+import { announceListening } from '../../shared/announce-listening.js'
 export function createChromeBrowser(
   store: ProfileStore,
   logger: Logger,
@@ -85,13 +86,7 @@ async function main(): Promise<void> {
     )
     process.exit(1)
   }
-  if (process.connected)
-    process.send?.({
-      channel: 'brocrew-plugin-node:v1',
-      runId: process.env.BROCREW_PLUGIN_RUN_ID,
-      type: 'listening',
-      port: (running.httpServer.address() as { port: number }).port,
-    })
+  announceListening(running.httpServer)
   // A restart reopens nothing: the person and agents open Chrome profiles when they need them.
   installShutdownSignals({ closeAll: () => browser.closeAll() })
   process.on('unhandledRejection', (e) =>
@@ -104,4 +99,3 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 export { startAgentChrome } from './app.js'
 export { loadConfig } from './config.js'
 export { createProfileStore } from './profiles/store.js'
-export { TabRegistry } from './tabs.js'

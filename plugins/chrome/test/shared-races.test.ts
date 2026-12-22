@@ -3,16 +3,18 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { buildSync } from 'esbuild'
 import { afterAll, afterEach, beforeAll, expect, it, onTestFailed } from 'vitest'
 import { createProfileStore } from '../src/profiles/store.js'
 import { createSharedProfileStore } from '../src/profiles/sharedStore.js'
 import { identity, ownerState, withSharedLock } from '../src/profiles/sharedLock.js'
+import { removeTempHome, removeTempHomes } from '../../shared/test/remove-temp-home.js'
 const roots: string[] = []
 const children: ReturnType<typeof spawn>[] = []
-afterEach(() => {
+afterEach(async () => {
   for (const c of children.splice(0)) if (c.exitCode === null) c.kill('SIGKILL')
-  for (const p of roots.splice(0)) fs.rmSync(p, { recursive: true, force: true })
+  await removeTempHomes(roots.splice(0))
 })
 // The worker bundle and its Windows birth helper are the same for every test: build and copy them
 // once per file. Each test still gets its own registry, homes and barrier files.
@@ -40,8 +42,8 @@ const workerBundle = () => {
 beforeAll(() => {
   workerBundle()
 })
-afterAll(() => {
-  if (built) fs.rmSync(path.dirname(built), { recursive: true, force: true })
+afterAll(async () => {
+  if (built) await removeTempHome(path.dirname(built))
 })
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fictional-shared-race-'))
@@ -63,7 +65,9 @@ function fixture() {
     const child = spawn(
       process.execPath,
       [worker, command, local, shared, id, path.join(root, 'barrier'), boundary],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        stdio: command === 'flags' ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
+      },
     )
     children.push(child)
     let output = ''
@@ -157,16 +161,15 @@ it('separate workspace flag writers preserve both scoped intents', async () => {
   f.open().create('fern', 'panel')
   const b = f.start('flags', 'beta')
   const c = f.start('flags', 'test')
-  await until(
-    () =>
-      fs.existsSync(path.join(f.root, 'barrier.beta.ready')) &&
-      fs.existsSync(path.join(f.root, 'barrier.test.ready')),
-    b,
-    c,
+  await Promise.all(
+    [b, c].map(async ({ child, done }) => {
+      const ready = once(child, 'message').then(([message]) => message)
+      expect(await Promise.race([ready, done]), `worker ${child.pid} ready`).toBe('ready')
+    }),
   )
-  f.go()
-  expect(await b.done).toBe(0)
-  expect(await c.done).toBe(0)
+  b.child.send('write')
+  c.child.send('write')
+  expect(await Promise.all([b.done, c.done])).toEqual([0, 0])
   expect(b.text()).toBe('updated\n')
   expect(c.text()).toBe('updated\n')
   const r = JSON.parse(fs.readFileSync(path.join(f.shared, 'registry.json'), 'utf8'))

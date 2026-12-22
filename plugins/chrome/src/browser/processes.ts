@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 export type Platform = NodeJS.Platform
-export type Signal = 'SIGTERM' | 'SIGKILL'
+type Signal = 'SIGTERM' | 'SIGKILL'
 export type RunProgram = (
   file: string,
   args: readonly string[],
@@ -21,8 +21,15 @@ export const realRun: RunProgram = (file, args, signal) =>
     )
   })
 export const BROWSER_EXE = /^(google chrome|chromium|chrome|msedge|microsoft[- ]edge)/i
-export const WINDOWS_LIST_SCRIPT =
-  '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine,Name | ConvertTo-Csv -NoTypeInformation'
+export const WINDOWS_LIST_COMMAND = {
+  file: 'powershell',
+  args: [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine,Name | ConvertTo-Csv -NoTypeInformation',
+  ],
+} as const
 function csvRows(text: string): string[][] | undefined {
   const rows: string[][] = []
   let row: string[] = [],
@@ -97,7 +104,7 @@ export function parseCimRows(csv: string): CimProcessRow[] | undefined {
   return result
 }
 /** Command-bearing adapter for positive process matching; never use its count as an absence proof. */
-export function parseCimCsv(csv: string): string {
+function parseCimCsv(csv: string): string {
   return (parseCimRows(csv) ?? [])
     .filter((row) => row.command)
     .map((row) => `${row.pid} ${row.command.replace(/\s+/g, ' ')}`)
@@ -109,11 +116,8 @@ export async function processList(
   signal?: AbortSignal,
 ): Promise<string> {
   if (platform === 'win32') {
-    const out = await run(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_LIST_SCRIPT],
-      signal,
-    )
+    const { file, args } = WINDOWS_LIST_COMMAND
+    const out = await run(file, [...args], signal)
     return out === null ? '' : parseCimCsv(out)
   }
   return (await run('ps', ['-axo', 'pid=,command='], signal)) ?? ''
@@ -169,7 +173,7 @@ export interface EndDeps {
   now?: () => number
   mainWaitMs?: number
 }
-export const MAIN_TERM_WAIT_MS = 1500
+const MAIN_TERM_WAIT_MS = 1500
 const isMain = (p: BrowserProcess): boolean => !/ --type=/.test(p.command)
 const sleepFor = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 /**

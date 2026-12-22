@@ -3,14 +3,14 @@ import { unwrapBrowserHandle, type ProfileBrowser } from './browser/profileBrows
 import { untilAbort } from './browser/waitForBrowser.js'
 import { settledWithin } from './settled.js'
 export class TabError extends Error {}
-export const RING_SIZE = 200
+const RING_SIZE = 200
 const CHOOSER_RESTORE_MS = 1000
-export interface Ring<T> {
+interface Ring<T> {
   push(entry: Omit<T, 'seq'>): T
   since(since?: number): T[]
   readonly lastSeq: number
 }
-export function createRing<
+function createRing<
   T extends {
     seq: number
   },
@@ -30,12 +30,12 @@ export function createRing<
     },
   }
 }
-export interface ConsoleLine {
+interface ConsoleLine {
   seq: number
   type: string
   text: string
 }
-export interface NetworkEntry {
+interface NetworkEntry {
   seq: number
   method: string
   url: string
@@ -67,12 +67,23 @@ export interface TabState {
     at: number
   }>
 }
-export async function answerDialog(tab: TabState, plan: DialogPlan): Promise<'open' | 'next'> {
+export async function answerDialog(
+  tab: TabState,
+  plan: DialogPlan,
+): Promise<'open' | 'closed' | 'next'> {
   const pending = tab.pendingDialog
   if (pending) {
-    await (plan.accept ? pending.accept(plan.promptText) : pending.dismiss())
+    let answered: 'open' | 'closed' = 'open'
+    try {
+      await (plan.accept ? pending.accept(plan.promptText) : pending.dismiss())
+    } catch (error) {
+      // Playwright is not told when a person closes a dialog in the window; it only refuses the
+      // answer, Chrome's words first and its own on every later try.
+      if (!/No dialog is showing|already handled/.test(String(error))) throw error
+      answered = 'closed'
+    }
     if (tab.pendingDialog === pending) tab.pendingDialog = null
-    return 'open'
+    return answered
   }
   tab.dialogPlan = plan
   return 'next'

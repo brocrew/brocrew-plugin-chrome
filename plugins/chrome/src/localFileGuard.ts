@@ -1,7 +1,15 @@
+import {
+  assertFilePath,
+  assertFilePathPrefix,
+  below,
+  pathFor,
+  realPathInsideRoots,
+  same,
+  type PathApi,
+} from '../../shared/local-file-path.js'
 import { openResolvedFile } from '../../shared/file-reader.js'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
-import * as path from 'node:path'
 import type { Readable } from 'node:stream'
 export class LocalFileGuardError extends Error {}
 export interface LocalFileGuardConfig {
@@ -13,7 +21,7 @@ export interface LocalFileGuardConfig {
   platform?: NodeJS.Platform
   fs?: GuardFs
 }
-export type GuardFs = Pick<
+type GuardFs = Pick<
   typeof fs,
   | 'lstatSync'
   | 'fstatSync'
@@ -37,18 +45,8 @@ export interface GuardedFile {
   readAll(): Buffer
   close(): void
 }
-export const DEFAULT_MAX_BYTES = 50 * 1024 * 1024
-type PathApi = typeof path.posix
-const pathFor = (platform: NodeJS.Platform): PathApi =>
-  platform === 'win32' ? path.win32 : path.posix
-const same = (a: string, b: string, win: boolean): boolean =>
-  win ? a.toLowerCase() === b.toLowerCase() : a === b
-function below(child: string, parent: string, sep: string, win: boolean): string | null {
-  const n = parent.length
-  if (child.length <= n || !same(child.slice(0, n), parent, win) || child[n] !== sep) return null
-  return child.slice(n + 1)
-}
-export interface ConfigOpts {
+const DEFAULT_MAX_BYTES = 50 * 1024 * 1024
+interface ConfigOpts {
   platform?: NodeJS.Platform
   homedir?: () => string
   exists?: (p: string) => boolean
@@ -59,11 +57,11 @@ function homeOf(env: NodeJS.ProcessEnv, opts: ConfigOpts, win: boolean): string 
 }
 const mountOf = (env: NodeJS.ProcessEnv): string =>
   env.HOST_HOME_MOUNT !== undefined ? env.HOST_HOME_MOUNT : env.HOST_HOME ? '/host-home' : ''
-export function defaultRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+function defaultRoots(env: NodeJS.ProcessEnv = process.env): string[] {
   const chosen = env.LOCAL_FILE_WORKSPACE?.trim()
   return chosen ? [chosen] : []
 }
-export function configFromEnv(
+function configFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   opts: ConfigOpts = {},
 ): LocalFileGuardConfig {
@@ -105,52 +103,23 @@ export function openGuardedFile(
   input: unknown,
   cfg: LocalFileGuardConfig = configFromEnv(),
 ): GuardedFile {
-  if (
-    typeof input !== 'string' ||
-    input.trim() === '' ||
-    input.length > 1000 ||
-    input.includes('\0')
-  ) {
-    refuse('the path is missing or invalid')
-  }
+  assertFilePath(input, refuse)
   const platform = cfg.platform ?? process.platform
   const win = platform === 'win32'
   const P = pathFor(platform)
   const io: GuardFs = cfg.fs ?? fs
   const realpath = (p: string): string => (win ? io.realpathSync.native(p) : io.realpathSync(p))
-  const lead = input.trim()
-  if (/^[\\/]{2}/.test(lead))
-    refuse(
-      'network (UNC) and device paths such as \\\\server\\share, //server/share, \\\\?\\ and \\\\.\\ are not allowed',
-    )
-  if (win && input.slice(2).includes(':')) refuse('the path is missing or invalid')
+  assertFilePathPrefix(input, win, refuse)
   const requested = P.resolve(expand(input.trim(), cfg.hostHome, P, win))
-  const mapped = toContainer(requested, cfg, P, win)
-  let real: string
-  try {
-    real = realpath(mapped)
-  } catch {
-    refuse('the file does not exist or cannot be read')
-  }
-  let matched = false
-  for (const root of cfg.roots) {
-    const hostRoot = P.resolve(expand(root, cfg.hostHome, P, win))
-    let realRoot: string
-    try {
-      realRoot = realpath(toContainer(hostRoot, cfg, P, win))
-    } catch {
-      continue
-    }
-    if (below(real, realRoot, P.sep, win) !== null) {
-      matched = true
-      break
-    }
-  }
-  if (!matched) {
-    refuse(
-      `it is outside the allowed folder (${cfg.roots.map((r) => r.replace(cfg.hostHome, '~')).join(', ')}), or a link points outside it`,
-    )
-  }
+  const real = realPathInsideRoots(
+    toContainer(requested, cfg, P, win),
+    cfg.roots.map((root) =>
+      toContainer(P.resolve(expand(root, cfg.hostHome, P, win)), cfg, P, win),
+    ),
+    cfg.roots.map((r) => r.replace(cfg.hostHome, '~')).join(', '),
+    { realpath, P, win },
+    refuse,
+  )
   const file = openResolvedFile(real, cfg, io, win, LocalFileGuardError)
   const { fd: fdFinal, size, close } = file
   return {

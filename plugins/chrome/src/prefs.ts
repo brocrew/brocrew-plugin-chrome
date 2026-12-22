@@ -1,10 +1,11 @@
+import { isRecord as isObject } from './shared/records.js'
 import fs from 'node:fs'
 import { privateFolder } from './privatePaths.js'
 import path from 'node:path'
 import { ToolError } from './toolError.js'
 import { writeAtomicallySync } from '../../shared/atomic-file.js'
 export type SettingKind = 'bool' | 'languages' | 'content'
-export const SETTINGS: Readonly<Record<string, SettingKind>> = {
+const SETTINGS: Readonly<Record<string, SettingKind>> = {
   'download.prompt_for_download': 'bool',
   'intl.accept_languages': 'languages',
   'translate.enabled': 'bool',
@@ -60,8 +61,6 @@ function readJson(file: string): Record<string, unknown> | null {
     throw new ToolError('the profile preferences are not valid JSON')
   }
 }
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
 function getPath(root: Record<string, unknown>, dotted: string): unknown {
   let cur: unknown = root
   for (const part of dotted.split('.')) {
