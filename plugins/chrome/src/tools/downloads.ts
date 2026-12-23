@@ -60,6 +60,8 @@ export function waitForDownload(
     page.on('crash', pageGone)
     if (signal?.aborted) abort()
     else signal?.addEventListener('abort', abort, { once: true })
+    // A tab that closed while the wait was set up doesn't say so again.
+    if (page.isClosed()) pageGone()
   })
 }
 class DownloadTooLarge extends Error {}
@@ -81,6 +83,14 @@ function downloadCounter(deps: ToolDeps) {
     },
   })
   return { cap, bytes: () => bytes }
+}
+/** Reserves a new file in today's downloads folder. */
+function todaysFile(deps: ToolDeps, name: string) {
+  const dir = path.join(deps.downloadsRoot, dayFolder((deps.now ?? (() => new Date()))()))
+  privateFolder(path.dirname(deps.downloadsRoot), deps.downloadsRoot, true)
+  privateFolder(deps.downloadsRoot, dir, true)
+  const privateFiles = new PrivateDownloadFiles(deps.downloadsRoot)
+  return { ...reserveFile(dir, sanitizeDownloadName(name)), privateFiles }
 }
 export async function fetchToDisk(
   deps: ToolDeps,
@@ -125,13 +135,9 @@ export async function fetchToDisk(
       } catch {
         /* Continue without this optional result. */
       }
-      const dir = path.join(deps.downloadsRoot, dayFolder((deps.now ?? (() => new Date()))()))
-      privateFolder(path.dirname(deps.downloadsRoot), deps.downloadsRoot, true)
-      privateFolder(deps.downloadsRoot, dir, true)
-      const privateFiles = new PrivateDownloadFiles(deps.downloadsRoot)
-      const { fd, target } = reserveFile(
-        dir,
-        sanitizeDownloadName(disposition ? safeDecode(disposition) : urlName),
+      const { fd, target, privateFiles } = todaysFile(
+        deps,
+        disposition ? safeDecode(disposition) : urlName,
       )
       const received = downloadCounter(deps)
       try {
@@ -215,11 +221,7 @@ export async function saveDownload(
     const source = await wait(download.createReadStream(), (late) => late?.destroy())
     checkToolAuthorization(deps)
     if (!source) throw new ToolError('the download failed')
-    const dir = path.join(deps.downloadsRoot, dayFolder((deps.now ?? (() => new Date()))()))
-    privateFolder(path.dirname(deps.downloadsRoot), deps.downloadsRoot, true)
-    privateFolder(deps.downloadsRoot, dir, true)
-    const privateFiles = new PrivateDownloadFiles(deps.downloadsRoot)
-    const { fd, target } = reserveFile(dir, sanitizeDownloadName(download.suggestedFilename()))
+    const { fd, target, privateFiles } = todaysFile(deps, download.suggestedFilename())
     const received = downloadCounter(deps)
     try {
       await pipeline(source, received.cap, fs.createWriteStream(target, { fd }), {

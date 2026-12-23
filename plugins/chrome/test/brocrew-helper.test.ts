@@ -17,6 +17,7 @@ import {
 } from '../src/browser/brocrewHelper.js'
 import { HELPER_ID, listExtensions } from '../src/extensions.js'
 import { removeTempHomes } from '../../shared/test/remove-temp-home.js'
+import { holdBriefly } from '../../shared/test/held-file.js'
 
 const shipped = fileURLToPath(new URL('../helper/', import.meta.url))
 const workerSource = fs.readFileSync(path.join(shipped, 'worker.js'), 'utf8')
@@ -28,6 +29,7 @@ class FakeWorker extends EventEmitter {
   menu = new Map<string, Record<string, unknown>>()
   sandbox: vm.Context
   evaluate: (fn: unknown, arg?: unknown) => Promise<unknown>
+  crashed = false
   constructor(
     readonly fixture: Fixture,
     readonly address = `chrome-extension://${HELPER_ID}/worker.js`,
@@ -65,7 +67,7 @@ class FakeWorker extends EventEmitter {
     this.evaluate = async (fn, arg) => {
       this.fixture.evaluated.push(arg)
       if (this.fixture.evaluateFails) throw new Error('Execution context was destroyed')
-      if (this.fixture.evaluateHangs) return new Promise(() => undefined)
+      if (this.fixture.evaluateHangs || this.crashed) return new Promise(() => undefined)
       return vm.runInContext(`(${String(fn)})(${JSON.stringify(arg)})`, this.sandbox)
     }
   }
@@ -124,6 +126,12 @@ class Fixture extends EventEmitter {
                       ],
               }
             }
+            if (method === 'Target.getTargets')
+              return {
+                targetInfos: this.workers
+                  .filter((worker) => !worker.crashed)
+                  .map((worker) => ({ type: 'service_worker', url: worker.url() })),
+              }
             if (method === 'Extensions.uninstall') {
               this.installed = undefined
               for (const worker of this.workers.splice(0)) worker.emit('close')
@@ -151,6 +159,10 @@ class Fixture extends EventEmitter {
         }
       },
     }
+  }
+  /** The worker's process ends. Playwright still lists the worker and says nothing. */
+  crash() {
+    for (const worker of this.workers) worker.crashed = true
   }
   /** The worker stops, as an idle MV3 worker does. */
   sleep() {
@@ -371,6 +383,34 @@ describe('installing the helper', () => {
     fs.symlinkSync(home, path.join(profileDir, 'brocrew-helper'))
     expect(() => copyHelper(shipped, profileDir)).toThrow()
   })
+  it.runIf(process.platform === 'win32')(
+    'puts the helper in place although another program briefly holds one of its files',
+    () => {
+      const { profileDir } = setup()
+      const rename = fs.renameSync
+      vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+        holdBriefly(path.join(String(from), 'worker.js'))
+        rename(from, to)
+      })
+      const folder = copyHelper(shipped, profileDir)
+      expect(fs.readdirSync(folder).sort()).toEqual(['manifest.json', 'worker.js'])
+      expect(fs.readdirSync(path.dirname(folder))).toEqual([HELPER_VERSION])
+    },
+    30_000,
+  )
+  it.runIf(process.platform === 'win32')(
+    'uses the helper another start put in place first',
+    () => {
+      const { profileDir } = setup()
+      const rename = fs.renameSync
+      vi.spyOn(fs, 'renameSync').mockImplementationOnce((from, to) => {
+        fs.cpSync(String(from), String(to), { recursive: true })
+        rename(from, to)
+      })
+      expect(path.basename(copyHelper(shipped, profileDir))).toBe(HELPER_VERSION)
+    },
+    30_000,
+  )
   it('coexists with other immutable helper versions in an explicit shared root', () => {
     const { profileDir, home } = setup()
     const root = path.join(home, 'shared-helper')
@@ -548,6 +588,16 @@ describe('placing a tab with the helper', () => {
     expect(await helper.place(7, MARKER)).toEqual({ created: false, helper: 'off' })
     expect(methods(fixture).filter((m) => m === 'Extensions.loadUnpacked')).toHaveLength(1)
   })
+  it('starts a helper whose process ended, instead of waiting for it', async () => {
+    const { fixture, helper, installed } = setup()
+    await installed()
+    fixture.crash()
+    expect(await helper.place(7, MARKER, AbortSignal.timeout(1_000))).toEqual({
+      created: true,
+      windowId: 7,
+    })
+    expect(methods(fixture).filter((m) => m === 'Extensions.loadUnpacked')).toHaveLength(2)
+  })
   it('never reloads a helper the person turned off while it slept, and remembers off', async () => {
     const { fixture, helper, installed, remembered } = setup()
     await installed()
@@ -628,7 +678,7 @@ describe('placing a tab with the helper', () => {
     fixture.evaluateHangs = true
     const dispatched = fixture.evaluated.length
     const placing = helper.place(7, MARKER)
-    expect(fixture.evaluated.slice(dispatched)).toEqual([placeTab])
+    await vi.waitFor(() => expect(fixture.evaluated.slice(dispatched)).toEqual([placeTab]))
     fixture.emit('close')
     await expect(placing).rejects.toThrow('closed')
   })
@@ -639,7 +689,7 @@ describe('placing a tab with the helper', () => {
     const evaluate = vi.spyOn(fixture.workers[0], 'evaluate').mockReturnValue(reply.promise)
     const request = new AbortController()
     const placing = helper.place(7, MARKER, request.signal)
-    expect(evaluate).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledOnce())
     request.abort()
     reply.resolve({ ok: false, created: false })
     await expect(placing).resolves.toEqual({ created: false, helper: 'refused' })

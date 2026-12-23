@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { BrowserContext, CDPSession, Worker } from 'playwright-core'
+import { retry } from '../../../shared/atomic-file.js'
 import { HELPER_ID, listExtensions } from '../extensions.js'
 import type { Logger } from '../logger.js'
 import { privateFolder } from '../privatePaths.js'
@@ -92,14 +93,18 @@ export function copyHelper(source: string, profileDir: string, helperDir?: strin
     for (const file of files)
       fs.writeFileSync(path.join(staging, file.name), file.bytes, { flag: 'wx', mode: 0o600 })
     try {
-      fs.renameSync(staging, folder)
+      retry(() => fs.renameSync(staging, folder))
     } catch (error) {
-      if (!['EEXIST', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? ''))
-        throw error
+      // Another start put the same files there first; they are verified below.
+      if (!fs.existsSync(folder)) throw error
     }
     verify()
   } finally {
-    fs.rmSync(staging, { recursive: true, force: true })
+    try {
+      retry(() => fs.rmSync(staging, { recursive: true, force: true }))
+    } catch {
+      // A copy still held must not cost the helper that is already in place.
+    }
   }
   return folder
 }
@@ -199,6 +204,14 @@ export class BrocrewHelper implements TabPlacer {
   }
   private live(): Worker | undefined {
     return this.o.context.serviceWorkers().find((worker) => worker.url() === WORKER_URL)
+  }
+  /** Playwright keeps listing a worker whose process ended, and calls to it never answer: ask Chrome. */
+  private async running(
+    session: CDPSession,
+    signal = this.closed.signal,
+  ): Promise<Worker | undefined> {
+    const { targetInfos } = await this.wait(session.send('Target.getTargets'), signal)
+    return targetInfos.some((one) => one.url === WORKER_URL) ? this.live() : undefined
   }
   /** Loads the copy and resolves with the worker that started after the load was asked for. */
   private async load(
@@ -307,7 +320,7 @@ export class BrocrewHelper implements TabPlacer {
       }
       // Not loaded (removed, or off since launch), or Chrome cannot say: never load it here.
       if (enabled !== true || !this.folder) return undefined
-      const worker = this.live() ?? (await this.load(session, this.folder))
+      const worker = (await this.running(session)) ?? (await this.load(session, this.folder))
       await this.answers(worker)
       // Switched back on in chrome://extensions during this session.
       if (this.current === 'off') this.o.remember(false)
@@ -366,7 +379,12 @@ export class BrocrewHelper implements TabPlacer {
     while (this.installing && !signal.aborted)
       await untilAbort(this.installing.ready, signal).catch(() => undefined)
     if (signal.aborted || this.current === 'unavailable' || !this.o.allowed()) return unplaced()
-    let worker = this.current === 'ready' ? this.live() : undefined
+    let worker =
+      this.current === 'ready'
+        ? await this.withSession((session) => this.running(session, signal), signal).catch(
+            () => undefined,
+          )
+        : undefined
     if (!worker) worker = await untilAbort(this.wake(), signal).catch(() => undefined)
     if (signal.aborted || !worker || this.current !== 'ready' || !this.o.allowed())
       return unplaced()
