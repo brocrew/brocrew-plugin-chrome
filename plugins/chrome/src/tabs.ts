@@ -1,10 +1,34 @@
-import type { Dialog, Download, FileChooser, Page } from 'playwright-core'
+import type { Dialog, Download, FileChooser, Frame, Page } from 'playwright-core'
 import { unwrapBrowserHandle, type ProfileBrowser } from './browser/profileBrowser.js'
 import { untilAbort } from './browser/waitForBrowser.js'
 import { settledWithin } from './settled.js'
 export class TabError extends Error {}
 const RING_SIZE = 200
 const CHOOSER_RESTORE_MS = 1000
+/** Chrome lets a page do what needs a press for 5 seconds after one, and listening is one too. */
+const CATCHING_MS = 5000 + 1000
+/** Whether a person presses in this document while dialogs are caught. */
+const personPresses = (frame: Frame): Promise<boolean> =>
+  frame
+    .evaluate(
+      (ms) =>
+        new Promise<boolean>((done) => {
+          const heard = new AbortController()
+          const end = (pressed: boolean) => {
+            heard.abort()
+            done(pressed)
+          }
+          for (const kind of ['pointerdown', 'keydown'])
+            addEventListener(kind, (event) => event.isTrusted && end(true), {
+              capture: true,
+              signal: heard.signal,
+            })
+          setTimeout(() => end(false), ms)
+        }),
+      // Never ends before the catching does.
+      CATCHING_MS + 1000,
+    )
+    .catch(() => false)
 interface Ring<T> {
   push(entry: Omit<T, 'seq'>): T
   since(since?: number): T[]
@@ -59,7 +83,15 @@ export interface TabState {
   network: Ring<NetworkEntry>
   dialogPlan: DialogPlan | null
   pendingDialog: Dialog | null
-  fileChooser: { accept?: (chooser: FileChooser) => void }
+  fileChooser: {
+    accept?: (chooser: FileChooser) => void
+    letGo?: () => void
+    /**
+     * An action is preparing to catch dialogs; the one before it must not switch that off. `over`:
+     * its time has run out meanwhile.
+     */
+    preparing?: 'yes' | 'over'
+  }
   notes: string[]
   closed: boolean
   pendingDownloads: Array<{
@@ -220,51 +252,72 @@ export class TabRegistry {
     const target = ref ? `ref ${ref}` : "the upload control's ref"
     const note = `Nothing was chosen. No system dialog was shown. Use upload_file with ${target} and the file paths.`
     let reported = false
-    const report = () => {
-      if (reported || tab.fileChooser.accept) return
+    const tell = () => {
+      if (!reported) tab.notes.push(note)
       reported = true
+    }
+    // After the action, and once a person has pressed: Chrome is shown its own dialogs again.
+    let later: NodeJS.Timeout | undefined
+    let theirs: Promise<unknown> | undefined
+    const report = (event: { backendNodeId?: number }) => {
+      if (!later) reported ||= !tab.fileChooser.accept
+      // showOpenFilePicker names no input, so receive never hears of it.
+      else if (event.backendNodeId === undefined && !theirs) tell()
     }
     const receive = (chooser: FileChooser) => {
       const accept = tab.fileChooser.accept
+      const element = chooser.element()
+      const drop = () => void element.dispose().catch(() => undefined)
       if (accept) {
         tab.fileChooser.accept = undefined
         accept(chooser)
-      } else {
-        report()
-        void chooser
-          .element()
-          .dispose()
+      } else if (theirs) {
+        // Caught in the moment of letting go, as after Enter: press again for the person.
+        void theirs
+          .then(() => element.evaluate((input) => (input as HTMLElement).click()))
           .catch(() => undefined)
+          .finally(drop)
+      } else {
+        if (later) tell()
+        reported = true
+        drop()
       }
     }
-    const stop = async () => {
-      let restored = !channel
-      try {
-        // Await Chrome's transition before off() queues its duplicate unsubscribe.
-        if (channel && !page.isClosed()) {
-          const disabling = channel.updateSubscription({ event: 'fileChooser', enabled: false })
-          await settledWithin(
-            disabling.then(
-              () => {
-                restored = true
-              },
-              () => undefined,
-            ),
-            CHOOSER_RESTORE_MS,
-          )
-        }
-      } finally {
-        page.off('filechooser', receive)
-        if (session) {
-          session.off('Page.fileChooserOpened', report)
-          detach(session)
-        }
+    const listen = (frame: Frame) =>
+      void personPresses(frame).then((pressed) => {
+        // While the agent's next action begins, that action catches dialogs itself.
+        if (pressed && tab.fileChooser.letGo === letGo && !tab.fileChooser.preparing)
+          theirs ??= intercept(false)!.catch(() => undefined)
+      })
+    const letGo = () => {
+      clearTimeout(later)
+      if (tab.fileChooser.letGo === letGo) tab.fileChooser.letGo = undefined
+      page.off('filechooser', receive)
+      page.off('framenavigated', listen)
+      if (session) {
+        session.off('Page.fileChooserOpened', report)
+        detach(session)
       }
-      const notes = reported ? [note] : []
-      if (!restored && !page.isClosed())
-        notes.push('Chrome did not confirm that the native file dialog was restored.')
-      return notes
     }
+    const end = async () => {
+      // Await Chrome's transition before off() queues its duplicate unsubscribe.
+      if (channel && !page.isClosed()) await settledWithin(intercept(false)!, CHOOSER_RESTORE_MS)
+      letGo()
+    }
+    // The page can still ask for a file for as long as Chrome counts the agent's own press.
+    const stop = () => {
+      if (!channel) letGo()
+      else {
+        page.on('framenavigated', listen)
+        page.frames().forEach(listen)
+        later = setTimeout(() => {
+          if (tab.fileChooser.preparing) tab.fileChooser.preparing = 'over'
+          else void end()
+        }, CATCHING_MS).unref()
+      }
+      return reported ? [note] : []
+    }
+    const previous = tab.fileChooser.letGo
     try {
       // Chrome's event arrives before Playwright fetches the element for FileChooser.
       // Use it to report an unfilled chooser in the originating action's reply.
@@ -276,16 +329,23 @@ export class TabRegistry {
         )
       }
       signal.throwIfAborted()
+      tab.fileChooser.preparing = 'yes'
       const enabling = intercept(true)
       page.on('filechooser', receive)
       if (enabling) await untilAbort(enabling, signal)
+      previous?.()
+      tab.fileChooser.letGo = letGo
     } catch (error) {
-      const notes = await stop()
-      if (notes.length) {
-        const reason = error instanceof Error ? error.message : String(error)
-        throw new TabError(`${reason}. No action was sent to the page. ${notes.join(' ')}`)
+      // The action before this one may still be catching; it ends that itself, unless it's over.
+      if (previous && tab.fileChooser.letGo === previous && tab.fileChooser.preparing !== 'over')
+        letGo()
+      else {
+        previous?.()
+        await end()
       }
       throw error
+    } finally {
+      tab.fileChooser.preparing = undefined
     }
     return stop
   }
