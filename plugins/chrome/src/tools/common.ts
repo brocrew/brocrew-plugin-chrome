@@ -96,12 +96,11 @@ export const urlIncludes: PropSpec = {
   maxLength: 200,
 }
 export const KEY = /^[A-Za-z0-9+_ -]{1,40}$/
+export const noProfileNamed = (name: string) =>
+  new ToolError(`no profile named "${name}" — list_browser_profiles shows the profiles that exist`)
 export function usableProfile(deps: ToolDeps, name: string): void {
   const rec = isProfileName(name) ? deps.store.get(name) : undefined
-  if (!rec)
-    throw new ToolError(
-      `no profile named "${name}" — list_browser_profiles shows the profiles that exist`,
-    )
+  if (!rec) throw noProfileNamed(name)
   if (rec.deleting) throw new ToolError(RENAME_ERRORS.deleting)
 }
 export const generationOf =
@@ -162,8 +161,8 @@ function readiness(deps: ToolDeps, timeoutMs: number) {
         : `tab ${id} was not ready within ${Math.ceil(timeoutMs / 1000)} s (${
             waiting === 'tab'
               ? 'an earlier call on this tab is still running'
-              : 'the browser did not answer'
-          }); nothing was sent`,
+              : 'the page did not answer'
+          }); nothing was sent${waiting === 'tab' ? '' : '. If it stays like this, go to another address with navigate, or open another tab'}`,
     )
   return { signal, notReady }
 }
