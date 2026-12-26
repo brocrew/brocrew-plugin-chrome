@@ -1,6 +1,6 @@
 {
   "name": "brocrew-plugin-chrome",
-  "version": "0.1.43",
+  "version": "0.1.45",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
